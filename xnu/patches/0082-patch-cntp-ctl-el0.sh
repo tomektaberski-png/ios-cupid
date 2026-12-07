@@ -1,34 +1,22 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+import os
+import re
 
-files=$(grep -rl "fiq_context_init\|CNTP_CTL_EL0\|cntp_ctl_el0" . 2>/dev/null || true)
-if [ -z "$files" ]; then
-echo "0082: brak dopasowan dla fiq_context_init / CNTP_CTL_EL0"
-exit 0
-fi
-
-for f in $files; do
-case "$f" in
-*.c|*.s|*.S|*.h)
-  echo "0082: sprawdzam $f"
-  python3 - "$f" << 'PY'
-import sys, re
-
-path = sys.argv[1]
-try:
-with open(path, "r", encoding="utf-8", errors="ignore") as fp:
-    src = fp.read()
-except OSError:
-sys.exit(0)
-
-orig = src
-src = re.sub(r'(?im)\bmsr\s+cntp_ctl_el0\s*,\s*x\d+', 'nop', src)
-
-if src != orig:
-with open(path, "w", encoding="utf-8") as fp:
-    fp.write(src)
-print(f"0082: zmodyfikowano {path}")
-PY
-  ;;
-esac
-done
+exts = {".c", ".s", ".S", ".h"}
+for root, _, files in os.walk("."):
+for name in files:
+    if os.path.splitext(name)[1] not in exts:
+        continue
+    path = os.path.join(root, name)
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fp:
+            src = fp.read()
+    except OSError:
+        continue
+    if "cntp_ctl_el0" in src.lower():
+        print(f"0082: sprawdzam {path}")
+        patched = re.sub(r"(?im)\bmsr\s+cntp_ctl_el0\s*,\s*x\d+", "nop", src)
+        if patched != src:
+            with open(path, "w", encoding="utf-8") as fp:
+                fp.write(patched)
+            print(f"0082: zmodyfikowano {path}")
