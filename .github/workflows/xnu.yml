@@ -73,19 +73,21 @@ jobs:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
-          python3 - << 'EOF'
+      python3 - << 'EOF'
       import glob, re
-      for pat in ("dxb/**/*.c", "dxb/**/*.s", "dxb/**/*.S", "dxb/**/*.h"):
-          for path in glob.glob(pat, recursive=True):
+      for ext in ("*.c", "*.s", "*.S", "*.h"):
+          for path in glob.glob(f"dxb/**/{ext}", recursive=True):
               try:
-                  s = open(path, "r", encoding="utf-8", errors="ignore").read()
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      s = f.read()
               except OSError:
                   continue
-              if "CNTP_CTL_EL0" in s or "cntp_ctl_el0" in s or "s3_3_c14_c2_1" in s:
-                  ns = re.sub(r'(?im)^([^/\n]*\bmsr\s+cntp_ctl_el0\s*,\s*x\d+.*)$', r'// \1', s)
-                  ns = re.sub(r'(?im)\bs3_3_c14_c2_1\b', 'xzr', ns)
+              if "cntp_ctl_el0" in s.lower() or "s3_3_c14_c2_1" in s.lower():
+                  ns = re.sub(r"(?im)^([^/\n]*\bmsr\s+cntp_ctl_el0\s*,\s*x\d+.*)$", r"// \1", s)
+                  ns = re.sub(r"(?im)\bs3_3_c14_c2_1\b", "xzr", ns)
                   if ns != s:
-                      open(path, "w", encoding="utf-8").write(ns)
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(ns)
                       print("Patched CNTP_CTL_EL0 in:", path)
       EOF
       bash build.sh
