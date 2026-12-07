@@ -8,3 +8,10 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+
+*.img
+*.dtb
+*.dts
+*.img
+*.dtb
+*.dts
