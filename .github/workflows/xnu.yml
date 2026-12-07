@@ -72,23 +72,7 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: |
-          python3 - << 'EOF'
-      import glob, re
-      for pat in ("dxb/**/*.c", "dxb/**/*.s", "dxb/**/*.S", "dxb/**/*.h"):
-          for path in glob.glob(pat, recursive=True):
-              try:
-                  s = open(path, "r", encoding="utf-8", errors="ignore").read()
-              except OSError:
-                  continue
-              if "CNTP_CTL_EL0" in s or "cntp_ctl_el0" in s or "s3_3_c14_c2_1" in s:
-                  ns = re.sub(r'(?im)^([^/\n]*\bmsr\s+cntp_ctl_el0\s*,\s*x\d+.*)$', r'// \1', s)
-                  ns = re.sub(r'(?im)\bs3_3_c14_c2_1\b', 'xzr', ns)
-                  if ns != s:
-                      open(path, "w", encoding="utf-8").write(ns)
-                      print("Patched CNTP_CTL_EL0 in:", path)
-      EOF
-      bash build.sh
+        run: bash build.sh
 
       - name: Package build tree for local compiles
         if: always()
