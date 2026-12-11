@@ -1,10 +1,19 @@
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
+@@ -490,7 +490,7 @@ bsd_init(void)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
+ #endif
+ 
+-#define DEBUG_BSDINIT 0
++#define DEBUG_BSDINIT 1
+ 
+ #if DEBUG_BSDINIT
+ #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
 @@ -1131,6 +1131,7 @@ setconf(void)
-u_int32_t       flags;
-kern_return_t   err;
-
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
 +	printf("SWEET DIAG: enter setconf\n");
-err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
-if (err) {
-panic("setconf: IOFindBSDRoot failed: %d", err);
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+ 	if (err) {
+ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
