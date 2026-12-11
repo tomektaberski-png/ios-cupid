@@ -1,0 +1,24 @@
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -357,6 +357,9 @@ static int
+ ufs_take_over_host(void)
+ {
+ 	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	printf("SWEET UFS: ver 0x%x cap 0x%x hce 0x%x hcs 0x%x is 0x%x utrlba 0x%x:%08x rsr 0x%x dbr 0x%x dma 0x%llx\n",
++	    ufs_rd(0x08), ufs_rd(REG_CAP), hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA),
++	    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTRLDBR), su.dma_pa);
+ 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
+ 		printf("SWEET UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
+ 		return ENXIO;
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -775,6 +775,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		OSSafeReleaseNULL(matching);
+ 		int ufs_error = sweet_ufs_rootdev(root);
+ 		if (ufs_error) {
++			/* Keep the SWEET UFS reason on screen before the panic log covers it. */
++			printf("SWEET UFS: root unavailable (%d); panic in 60 s\n", ufs_error);
++			IOSleep(60 * 1000);
+ 			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
+ 		}
+ 		strlcpy(rootName, rdBootVar, rootNameSize);
