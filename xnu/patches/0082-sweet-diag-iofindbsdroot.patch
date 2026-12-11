@@ -1,0 +1,10 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1131,6 +1131,7 @@ setconf(void)
+ 	u_int32_t       flags;
+ 	kern_return_t   err;
+ 
++	printf("SWEET DIAG: before IOFindBSDRoot\n");
+ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+ 	if (err) {
+ 		panic("setconf: IOFindBSDRoot failed: %d", err);
