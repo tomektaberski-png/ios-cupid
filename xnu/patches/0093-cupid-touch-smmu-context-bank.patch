@@ -1,0 +1,214 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index a7ec45b..a5b9c4c 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -236,6 +236,7 @@ static struct {
+ 	unsigned gpii, cpol, cpha, clk_src, clk_div;
+ 	uint32_t tx_wp, rx_wp, ev_rp, ev_wp; /* ring offsets */
+ 	unsigned gpi_errors;
++	vm_offset_t smmu_cb;
+ } st;
+ static int touch_sleep_chan;
+ 
+@@ -408,6 +409,10 @@ gpi_dump(const char *why)
+ 	    gpi_rd(GPI_TYPE_IRQ(n)), gpi_rd(GPI_SRC_CH(n)), gpi_rd(GPI_SRC_EV(n)),
+ 	    gpi_rd(GPI_GLOB_STTS(n)), gpi_rd(GPI_GPII_STTS(n)), gpi_rd(GPI_ERRLOG(n)),
+ 	    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
++	if (st.smmu_cb) {
++		printf("SWEET TOUCH: smmu fsr=%#x far=%#x%08x fsynr0=%#x\n", touch_rd(st.smmu_cb, 0x58),
++		    touch_rd(st.smmu_cb, 0x64), touch_rd(st.smmu_cb, 0x60), touch_rd(st.smmu_cb, 0x68));
++	}
+ }
+ 
+ /* Channel (chid 0/1) or event-ring (chid < 0) command; poll the context state. */
+@@ -432,64 +437,131 @@ gpi_cmd(int chid, uint32_t op, uint32_t want)
+ }
+ 
+ /*
+- * The GPI masters memory through apps_smmu as stream 0x5b6. Report how the boot
+- * chain left that stream; if nothing matches it and unmatched streams fault,
+- * add a bypass stream-match entry in a free slot (what Linux's identity domain
+- * amounts to for a DMA-unaware driver).
++ * The GPI masters memory through apps_smmu as stream 0x5b6. The hypervisor
++ * turns bypass stream entries into fault entries (seen: s2cr reads back
++ * 0x20000), and a faulting DMA resets the phone. So do what Linux does: give
++ * the stream its own stage-1 context bank, here an identity map of the 2 MB
++ * block holding our DMA page (non-cacheable, the GPI isn't coherent).
++ * Everything is read back; DMA is only allowed once the stream verifiably
++ * translates through our bank. sweettouchsmmu=0 skips this and touch.
+  */
+-static void
++static bool
+ touch_smmu(void)
+ {
++	int enable = 1;
++	(void)PE_parse_boot_argn("sweettouchsmmu", &enable, sizeof(enable));
+ 	vm_offset_t g = ml_io_map(SMMU_PA, 0x1000);
+-	if (!g) {
+-		return;
++	if (!g || !enable) {
++		printf("SWEET TOUCH: smmu setup %s; no DMA\n", g ? "disabled" : "unmapped");
++		return false;
+ 	}
+ 	uint32_t cr0 = touch_rd(g, 0x0), idr0 = touch_rd(g, 0x20);
+-	unsigned nsmr = idr0 & 0xffu, free_idx = ~0u;
++	uint32_t idr1 = touch_rd(g, 0x24), idr2 = touch_rd(g, 0x28);
++	unsigned nsmr = idr0 & 0xffu, ncb = idr1 & 0xffu, free_idx = ~0u;
++	unsigned pgshift = (idr1 >> 31) ? 16u : 12u;
++	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
+ 	bool exids = (cr0 & (1u << 3)) != 0;
+-	printf("SWEET TOUCH: smmu cr0=%#x idr0=%#x smrs=%u clientpd=%u usfcfg=%u exids=%u\n",
+-	    cr0, idr0, nsmr, cr0 & 1u, (cr0 >> 10) & 1u, exids);
++	uint8_t used[256] = {0};
++	printf("SWEET TOUCH: smmu cr0=%#x idr0=%#x idr1=%#x idr2=%#x smrs=%u cbs=%u clientpd=%u exids=%u\n",
++	    cr0, idr0, idr1, idr2, nsmr, ncb, cr0 & 1u, exids);
+ 	if (cr0 & 1u) {
+-		return; /* SMMU disabled: everything passes untranslated */
++		return true; /* SMMU disabled: everything passes untranslated */
+ 	}
+ 	for (unsigned i = 0; i < nsmr && i < 128; ++i) {
+ 		uint32_t smr = touch_rd(g, 0x800u + 4u * i), s2cr = touch_rd(g, 0xc00u + 4u * i);
+-		bool valid;
+-		uint32_t id, mask;
+-		if (exids) {
+-			valid = (s2cr & (1u << 28)) != 0;
+-			id = smr & 0xffffu;
+-			mask = smr >> 16;
+-		} else {
+-			valid = (smr >> 31) != 0;
+-			id = smr & 0x7fffu;
+-			mask = (smr >> 16) & 0x7fffu;
+-		}
++		bool valid = exids ? (s2cr & (1u << 10)) != 0 : (smr >> 31) != 0;
++		uint32_t id = exids ? (smr & 0xffffu) : (smr & 0x7fffu);
++		uint32_t mask = exids ? (smr >> 16) : ((smr >> 16) & 0x7fffu);
+ 		if (!valid) {
+ 			if (free_idx == ~0u) {
+ 				free_idx = i;
+ 			}
+ 			continue;
+ 		}
++		if (((s2cr >> 16) & 3u) == 0) {
++			used[s2cr & 0xffu] = 1;
++		}
+ 		if (((id ^ SMMU_SID_GPI0) & ~mask & 0xffffu) == 0) {
+-			printf("SWEET TOUCH: smmu smr%u=%#x s2cr=%#x matches gpi stream (type %u cb %u)\n",
+-			    i, smr, s2cr, (s2cr >> 16) & 3u, s2cr & 0xffu);
+-			return;
++			printf("SWEET TOUCH: smmu smr%u=%#x s2cr=%#x already claims the gpi stream; no DMA\n",
++			    i, smr, s2cr);
++			return false;
+ 		}
+ 	}
+-	if (!((cr0 >> 10) & 1u)) {
+-		printf("SWEET TOUCH: smmu: gpi stream unmatched, unmatched streams bypass\n");
+-		return;
++	if (free_idx == ~0u || ncb == 0) {
++		printf("SWEET TOUCH: smmu: no free SMR/context bank; no DMA\n");
++		return false;
+ 	}
+-	if (free_idx == ~0u) {
+-		printf("SWEET TOUCH: smmu: gpi stream unmatched and no free SMR; DMA will fault\n");
+-		return;
++	/* Highest context bank no stream uses and that isn't enabled. */
++	vm_offset_t cbv = 0;
++	unsigned cb = ~0u;
++	for (unsigned c = ncb; c-- > 0 && ncb - c <= 16u;) {
++		if (used[c]) {
++			continue;
++		}
++		vm_offset_t v = ml_io_map(SMMU_PA + ((numpage + c) << pgshift), 0x1000);
++		if (v && !(touch_rd(v, 0x0) & 1u)) {
++			cbv = v;
++			cb = c;
++			break;
++		}
++	}
++	vm_offset_t gr1 = ml_io_map(SMMU_PA + (1u << pgshift), 0x1000);
++	vm_offset_t pt = 0;
++	if (!cbv || !gr1 || kmem_alloc_contig(kernel_map, &pt, 0x2000, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET TOUCH: smmu: no context bank / tables; no DMA\n");
++		return false;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)pt);
++	if (!pn || (st.mem_pa >> 39)) {
++		return false;
++	}
++	uint64_t pt_pa = ptoa_64(pn);
++	volatile uint64_t *l1 = (volatile uint64_t *)pt, *l2 = (volatile uint64_t *)(pt + 0x1000);
++	uint64_t iova = st.mem_pa;
++	l1[(iova >> 30) & 0x1ffu] = (pt_pa + 0x1000u) | 3u;               /* table */
++	l2[(iova >> 21) & 0x1ffu] = (iova & ~0x1fffffull) | (1ull << 11) /* nG */ |
++	    (1ull << 10) /* AF */ | (2ull << 8) /* SH outer */ | (1ull << 6) /* AP unpriv RW */ |
++	    (0ull << 2) /* MAIR attr 0: normal NC */ | 1u;                   /* block */
++	flush_dcache64((addr64_t)pt_pa, 0x2000, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	unsigned oas = (idr2 >> 4) & 0xfu;
++	unsigned asid = cb & 0xffu;
++	touch_wr(cbv, 0x0, 0);                                    /* SCTLR off while programming */
++	touch_wr(gr1, 0x800u + 4u * cb, 1u);                      /* CBA2R: VA64 */
++	touch_wr(gr1, 4u * cb, (1u << 16) | (0xfu << 12) | (3u << 8)); /* CBAR: S1, S2 bypass */
++	touch_wr(cbv, 0x10, (7u << 15) | (oas > 5u ? 5u : oas));  /* TCR2: SEP upstream, PASize */
++	touch_wr(cbv, 0x30, 25u | (2u << 12) | (1u << 23));       /* TCR: 39-bit, NC walk, OS, EPD1 */
++	touch_wr(cbv, 0x20, (uint32_t)pt_pa);                     /* TTBR0 */
++	touch_wr(cbv, 0x24, (uint32_t)(pt_pa >> 32) | (asid << 16));
++	touch_wr(cbv, 0x28, 0);                                   /* TTBR1 */
++	touch_wr(cbv, 0x2c, 0);
++	touch_wr(cbv, 0x38, 0x44u);                               /* MAIR0: attr0 normal NC */
++	touch_wr(cbv, 0x3c, 0);
++	touch_wr(cbv, 0x58, 0xffffffffu);                         /* clear FSR */
++	touch_wr(cbv, 0x618, 0);                                  /* TLBIALL */
++	touch_wr(cbv, 0x7f0, 0);                                  /* TLBSYNC */
++	for (unsigned i = 0; i < 1000 && (touch_rd(cbv, 0x7f4) & 1u); ++i) {
++		delay(1);
+ 	}
+-	touch_wr(g, 0xc00u + 4u * free_idx, (1u << 16) | (exids ? (1u << 28) : 0u));
+-	touch_wr(g, 0x800u + 4u * free_idx, exids ? SMMU_SID_GPI0 : ((1u << 31) | SMMU_SID_GPI0));
+-	printf("SWEET TOUCH: smmu: added bypass smr%u for stream %#x (smr=%#x s2cr=%#x)\n",
+-	    free_idx, SMMU_SID_GPI0, touch_rd(g, 0x800u + 4u * free_idx),
+-	    touch_rd(g, 0xc00u + 4u * free_idx));
++	touch_wr(cbv, 0x0, (1u << 12) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
++	uint32_t want_s2cr = cb | (exids ? (1u << 10) : 0u);       /* type 0: translate */
++	uint32_t want_smr = exids ? SMMU_SID_GPI0 : ((1u << 31) | SMMU_SID_GPI0);
++	touch_wr(g, 0xc00u + 4u * free_idx, want_s2cr);
++	touch_wr(g, 0x800u + 4u * free_idx, want_smr);
++	uint32_t s2cr = touch_rd(g, 0xc00u + 4u * free_idx), smr = touch_rd(g, 0x800u + 4u * free_idx);
++	uint32_t sctlr = touch_rd(cbv, 0x0), ttbr = touch_rd(cbv, 0x20);
++	printf("SWEET TOUCH: smmu cb%u smr%u=%#x s2cr=%#x sctlr=%#x ttbr0=%#x pt=%#llx map %#llx\n",
++	    cb, free_idx, smr, s2cr, sctlr, ttbr, (unsigned long long)pt_pa,
++	    (unsigned long long)(iova & ~0x1fffffull));
++	if ((s2cr & 0x300ffu) != cb || smr != want_smr || !(sctlr & 1u) || ttbr != (uint32_t)pt_pa) {
++		/* Not what we asked for: undo the stream entry and never DMA. */
++		touch_wr(g, 0x800u + 4u * free_idx, 0);
++		printf("SWEET TOUCH: smmu readback mismatch; no DMA (touch off)\n");
++		return false;
++	}
++	st.smmu_cb = cbv;
++	return true;
+ }
+ 
+ static void
+@@ -582,7 +654,9 @@ gpi_init(void)
+ 	}
+ 	st.mem_pa = ptoa_64(pn);
+ 	flush_dcache64((addr64_t)st.mem_pa, GPI_MEM, TRUE);
+-	touch_smmu();
++	if (!touch_smmu()) {
++		return false;
++	}
+ 	/* geni_se_select_gpi_mode */
+ 	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+ 	touch_wr(st.se, SE_S_IRQ_CLR, 0xffffffffu);
+@@ -991,6 +1065,11 @@ touch_thread(void *arg, wait_result_t result)
+ 	touch_wait(10);
+ 	touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, true);
+ 	touch_wait(50);
++	if (st.gpi) {
++		/* If this kills the phone, the line below is the last thing on screen. */
++		printf("SWEET TOUCH: first GPI DMA transfer in 1 s\n");
++		touch_wait(1000);
++	}
+ 	bool ready = false;
+ 	for (unsigned i = 0; i < 100 && !st.dead && !ready; ++i) {
+ 		if (touch_event(ev) == 0) {
