@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index b90ff80..430b8d3 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -200,10 +200,14 @@ touch_clocks(unsigned *level)
+ 	touch_wr(st.gcc, TOUCH_GCC_VOTE, touch_rd(st.gcc, TOUCH_GCC_VOTE) | TOUCH_GCC_BITS);
+ 	const uint32_t branches[] = {0x27004, 0x27008, 0x33000, 0x3300c, 0x274dc};
+ 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		/* Branches in hardware clock-gating mode (bit 1) read "off" while
++		 * idle; Linux skips the halt check for them (clk_branch_in_hwcg_mode). */
++		if (touch_rd(st.gcc, branches[i]) & 2u) {
++			continue;
++		}
+ 		if (!touch_wait_clear(st.gcc, branches[i], 1u << 31)) {
+-			printf("SWEET TOUCH: GCC branch %#x still off (%#x)\n", branches[i],
++			printf("SWEET TOUCH: GCC branch %#x still off (%#x); continuing\n", branches[i],
+ 			    touch_rd(st.gcc, branches[i]));
+-			return 0;
+ 		}
+ 	}
+ 	uint32_t dfs = touch_rd(st.gcc, TOUCH_RCG + 0x14u);
