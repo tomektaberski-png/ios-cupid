@@ -1,0 +1,146 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..981fd20 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -107,6 +107,7 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
++bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+new file mode 100644
+index 0000000..1256b7f
+--- /dev/null
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -0,0 +1,108 @@
++/*
++ * Xiaomi 12 (cupid, SM8450) CPU clocks through the EPSS hardware governor
++ * ("qcom,cpufreq-hw-epss", Linux drivers/cpufreq/qcom-cpufreq-hw.c).
++ * Each cluster has a firmware lookup table of performance levels; writing a
++ * level index to PERF_STATE makes EPSS switch PLL and voltage itself, with
++ * its own LMh thermal limits. No PLL, regulator or table is touched here.
++ *   domain 0  0x17d91000  cpu0-3 Cortex-A510
++ *   domain 1  0x17d92000  cpu4-6 Cortex-A710
++ *   domain 2  0x17d93000  cpu7   Cortex-X2
++ * Boot-args: sweetcpufreq=0 leaves the boot clocks alone;
++ * sweetcpumhz=<MHz> caps the level chosen in every cluster (default 2000).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_cpufreq_init(void);
++
++#define CF_ENABLE       0x000u
++#define CF_DCVS_CTRL    0x0b0u
++#define CF_FREQ_LUT     0x100u
++#define CF_VOLT_LUT     0x200u
++#define CF_PERF_STATE   0x320u
++#define CF_LUT_MAX      40u
++#define CF_XO_KHZ       19200u
++#define CF_ALT_KHZ      300000u /* LUT source 0: GPLL0 */
++
++static uint32_t
++cf_rd(vm_offset_t b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++cf_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++cf_domain(unsigned d, uint32_t pa, unsigned cores, unsigned cap_khz)
++{
++	vm_offset_t b = ml_io_map(pa, 0x1000);
++	if (!b) {
++		printf("SWEET CPUFREQ: domain%u map failed\n", d);
++		return;
++	}
++	if (!(cf_rd(b, CF_ENABLE) & 1u)) {
++		printf("SWEET CPUFREQ: domain%u hardware governor disabled; left alone\n", d);
++		return;
++	}
++	unsigned best = 0, best_khz = 0, prev = 0, n = 0;
++	unsigned cur = cf_rd(b, CF_PERF_STATE);
++	for (unsigned i = 0; i < CF_LUT_MAX; ++i) {
++		uint32_t f = cf_rd(b, CF_FREQ_LUT + 4u * i);
++		uint32_t mv = cf_rd(b, CF_VOLT_LUT + 4u * i) & 0xfffu;
++		unsigned khz = (f >> 30) ? CF_XO_KHZ * (f & 0xffu) : CF_ALT_KHZ;
++		if (i > 0 && khz == prev) {
++			break; /* the table repeats its last row */
++		}
++		printf("SWEET CPUFREQ: domain%u level%u %u MHz %u mV%s\n", d, i, khz / 1000u, mv,
++		    i == cur ? " (current)" : "");
++		if (khz <= cap_khz && khz >= best_khz) {
++			best = i;
++			best_khz = khz;
++		}
++		prev = khz;
++		++n;
++	}
++	if (n == 0 || best_khz == 0) {
++		printf("SWEET CPUFREQ: domain%u empty table\n", d);
++		return;
++	}
++	bool per_core = cf_rd(b, CF_DCVS_CTRL) & 1u;
++	cf_wr(b, CF_PERF_STATE, best);
++	for (unsigned c = 1; per_core && c < cores; ++c) {
++		cf_wr(b, CF_PERF_STATE + 4u * c, best);
++	}
++	printf("SWEET CPUFREQ: domain%u level %u -> %u (%u MHz)%s\n", d, cur, best,
++	    best_khz / 1000u, per_core ? " per-core" : "");
++}
++
++void
++sweet_cpufreq_init(void)
++{
++	int enabled = 1;
++	unsigned mhz = 2000;
++	(void)PE_parse_boot_argn("sweetcpufreq", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("sweetcpumhz", &mhz, sizeof(mhz));
++	if (!enabled) {
++		printf("SWEET CPUFREQ: disabled (sweetcpufreq=0)\n");
++		return;
++	}
++	if (mhz < 300 || mhz > 3200) {
++		mhz = 2000;
++	}
++	cf_domain(0, 0x17d91000u, 4, mhz * 1000u);
++	cf_domain(1, 0x17d92000u, 3, mhz * 1000u);
++	cf_domain(2, 0x17d93000u, 1, mhz * 1000u);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..6ae8099 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -51,6 +51,7 @@ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
++extern void sweet_cpufreq_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
+ 
+@@ -656,6 +657,7 @@ sweet_ufs_init(void)
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();
++	sweet_cpufreq_init();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+ 	sweet_touch_init();
