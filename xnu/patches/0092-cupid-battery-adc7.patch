@@ -1,0 +1,570 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1981490..78da2a6 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -1,9 +1,15 @@
+ /*
+- * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
+- * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
+- * Init is serialized by the single built-in SweetBattery personality.
+- * Battery APIDs are disjoint from the existing keys' 008/4c1 APIDs.
++ * SPMI access for SweetBattery on cupid (SM8450, PMIC arbiter v7).
++ * Layout (Linux spmi-pmic-arb.c, sm8450 "core/chnls/obsrvr/cnfg"):
++ *   core   0x0c400000  APID map at +0x2000 + 4n (PPID in bits [19:8])
++ *   chnls  0x0c500000  write channel, 0x1000 per APID
++ *   obsrvr 0x0c440000  read channel, 0x8000 per EE + 0x20 per APID
++ *   cnfg   0x0c42d000  owner table at +4n, bits [2:0] = EE allowed to write
++ * Reads: any peripheral on the PMICs we inspect (read-only observer command).
++ * Writes: only the PMK8350 VADC (SID 0, peripheral 0x31) and only when the
++ * arbiter says the apps EE owns it -- the same peripheral Linux drives from
++ * HLOS on cupid (dtbo vadc@3100). No charger, regulator or PON writes.
++ * The keys driver uses other APIDs; lanes are per-APID so they don't collide.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -14,17 +20,24 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+-#define SP_CORE_PA 0x0c440000u
+-#define SP_OBS_PA  0x0e600000u
+-#define SP_CFG_PA  0x0c40a000u
+-#define SP_NO_APID 0xffffu
++#define SP_CORE_PA   0x0c400000u
++#define SP_CHNLS_PA  0x0c500000u
++#define SP_OBS_PA    0x0c440000u
++#define SP_CNFG_PA   0x0c42d000u
++#define SP_MAP(n)    (0x2000u + 4u * (n))
++#define SP_OWNER(n)  (4u * (n))
++#define SP_MAX_APID  1024u
++#define SP_NO_APID   0xffffu
++#define SP_APPS_EE   0u
++#define SP_VADC_PPID 0x031u
+ 
+-static vm_offset_t sp_core, sp_obs, sp_cfg;
++static vm_offset_t sp_core, sp_obs, sp_cfg, sp_vadc_wr;
+ static IOLock *sp_lock;
+ static unsigned sp_count;
++static uint16_t sp_vadc_apid = SP_NO_APID;
+ static bool sp_attempted, sp_ready;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+-static bool sp_poisoned[512];
++static bool sp_poisoned[SP_MAX_APID];
+ 
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -34,23 +47,45 @@ sp_rd(vm_offset_t base, unsigned off)
+ 	return value;
+ }
+ 
++static void
++sp_wr(vm_offset_t base, unsigned off, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++/* One PPID can map more than once; prefer the apps-owned entry. */
+ static uint16_t
+ sp_find_apid(unsigned ppid)
+ {
+ 	uint16_t found = SP_NO_APID;
+ 	for (unsigned i = 0; i < sp_count; ++i) {
+-		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++		uint32_t map = sp_rd(sp_core, SP_MAP(i));
+ 		if (!map || ((map >> 8) & 0xfffu) != ppid) {
+ 			continue;
+ 		}
+-		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
+-		if (found == SP_NO_APID || owner == 0) {
++		if (found == SP_NO_APID || (sp_rd(sp_cfg, SP_OWNER(i)) & 7u) == SP_APPS_EE) {
+ 			found = (uint16_t)i;
+ 		}
+ 	}
+ 	return found;
+ }
+ 
++/* Done (bit 0) or error bits [3:1]; 0 ok, -1 error, -2 timeout. */
++static int
++sp_wait(vm_offset_t base, unsigned off)
++{
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(base, off);
++		if (status & 1u) {
++			return (status & 0x0eu) ? -1 : 0;
++		}
++		delay(1);
++	}
++	return -2;
++}
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -62,65 +97,106 @@ sweet_spmi_init(void)
+ 	if (!sp_lock) {
+ 		return -1;
+ 	}
+-	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
+-	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
+-	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
++	sp_core = ml_io_map(SP_CORE_PA, 0x3000);
++	sp_cfg = ml_io_map(SP_CNFG_PA, 0x1000);
++	sp_obs = ml_io_map(SP_OBS_PA, 0x8000); /* EE 0: 1024 * 0x20 */
+ 	if (!sp_core || !sp_cfg || !sp_obs) {
+ 		printf("SWEET BATTERY: SPMI mapping failed\n");
+ 		return -1;
+ 	}
+ 	uint32_t arb_version = sp_rd(sp_core, 0);
+ 	sp_count = sp_rd(sp_core, 4) & 0x7ffu;
+-	if (arb_version < 0x50000000u || arb_version >= 0x70000000u ||
+-	    !sp_count || sp_count > 512) {
++	if (arb_version < 0x70000000u || arb_version >= 0x80000000u ||
++	    !sp_count || sp_count > SP_MAX_APID) {
+ 		printf("SWEET BATTERY: unsupported SPMI arb=%#x APIDs=%u\n",
+ 		    arb_version, sp_count);
+ 		return -1;
+ 	}
++	sp_vadc_apid = sp_find_apid(SP_VADC_PPID);
++	unsigned owner = sp_vadc_apid == SP_NO_APID ? 0xffu :
++	    (sp_rd(sp_cfg, SP_OWNER(sp_vadc_apid)) & 7u);
++	if (sp_vadc_apid != SP_NO_APID && owner == SP_APPS_EE) {
++		sp_vadc_wr = ml_io_map(SP_CHNLS_PA + 0x1000u * sp_vadc_apid, 0x1000);
++	}
+ 	sp_ready = true;
+-	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+-	    arb_version, sp_count);
++	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u vadc APID=%u owner=%u%s\n",
++	    arb_version, sp_count, sp_vadc_apid, owner,
++	    sp_vadc_wr ? "" : " (not ours: no ADC conversions)");
+ 	return 0;
+ }
+ 
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks; keys retain their own lanes. */
+-	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	if (!sp_ready || !out || sid > 0xfu || addr > 0xffffu) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+-	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
+ 	}
+-	unsigned off = 0x80u * apid;
+-	uint32_t cmd = (1u << 27) | ((addr & 0xffu) << 4);
+-	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(sp_obs + off) = cmd; /* EXT_READL, BC=0 */
+-	__asm__ volatile("dsb osh" ::: "memory");
+-	for (unsigned i = 0; i < 1000; ++i) {
+-		uint32_t status = sp_rd(sp_obs, off + 0x08u);
+-		if (status & 1u) {
+-			if (status & 0x0eu) {
+-				IOLockUnlock(sp_lock);
+-				return -1;
+-			}
+-			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
+-			IOLockUnlock(sp_lock);
+-			return 0;
+-		}
+-		delay(1);
++	unsigned off = 0x20u * apid;
++	sp_wr(sp_obs, off, (1u << 27) | ((addr & 0xffu) << 4)); /* EXT_READL, BC=0 */
++	int rc = sp_wait(sp_obs, off + 0x08u);
++	if (rc == 0) {
++		*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
++	} else if (rc == -2) {
++		sp_poisoned[apid] = true;
++		printf("SWEET BATTERY: SPMI read timeout sid=%u addr=%#x APID=%u disabled\n",
++		    sid, addr, apid);
+ 	}
+-	sp_poisoned[apid] = true;
+-	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
+-	    sid, addr, apid);
+ 	IOLockUnlock(sp_lock);
+-	return -1;
++	return rc ? -1 : 0;
++}
++
++int
++sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
++{
++	if (!sp_ready || !sp_vadc_wr || sid != 0 || (addr >> 8) != SP_VADC_PPID ||
++	    sp_poisoned[sp_vadc_apid]) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	sp_wr(sp_vadc_wr, 0x10u, value);                    /* WDATA0 */
++	sp_wr(sp_vadc_wr, 0x00u, (addr & 0xffu) << 4);      /* EXT_WRITEL (0), BC=0 */
++	int rc = sp_wait(sp_vadc_wr, 0x08u);
++	if (rc == -2) {
++		sp_poisoned[sp_vadc_apid] = true;
++		printf("SWEET BATTERY: SPMI write timeout addr=%#x; ADC disabled\n", addr);
++	}
++	IOLockUnlock(sp_lock);
++	return rc ? -1 : 0;
++}
++
++/* Log which peripherals a PMIC exposes (type/subtype), to map the charger. */
++void
++sweet_spmi_list(unsigned sid)
++{
++	if (!sp_ready) {
++		return;
++	}
++	char line[96];
++	unsigned len = 0, shown = 0;
++	for (unsigned i = 0; i < sp_count; ++i) {
++		uint32_t map = sp_rd(sp_core, SP_MAP(i));
++		unsigned ppid = (map >> 8) & 0xfffu;
++		if (!map || (ppid >> 8) != sid) {
++			continue;
++		}
++		uint8_t type = 0, subtype = 0;
++		(void)sweet_spmi_read(sid, ((ppid & 0xffu) << 8) | 4u, &type);
++		(void)sweet_spmi_read(sid, ((ppid & 0xffu) << 8) | 5u, &subtype);
++		len += (unsigned)snprintf(line + len, sizeof(line) - len, " %02x:%02x/%02x",
++		    ppid & 0xffu, type, subtype);
++		if (++shown % 7 == 0) {
++			printf("SWEET BATTERY: sid%u%s\n", sid, line);
++			len = 0;
++		}
++	}
++	if (len) {
++		printf("SWEET BATTERY: sid%u%s\n", sid, line);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index 45565d1..c2bcafd 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -8,6 +8,9 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* Only the apps-owned PMK8350 VADC (SID 0, 0x31xx) is writable. */
++int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
++void sweet_spmi_list(unsigned sid);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..252f683 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -1,8 +1,12 @@
+ /*
+- * Built-in iOS battery bring-up service. Default: 100%, AC, not charging.
+- * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+- * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
+- * See report.md for binary evidence, register provenance and integration.
++ * Built-in iOS battery service for cupid (Xiaomi 12, SM8450).
++ * The fuel gauge and charger belong to the ADSP (pmic_glink), which we don't
++ * run; what HLOS can measure itself is the PMK8350 ADC7 (vadc@3100), as Linux
++ * does on cupid: PM8350B (SID 3) VBAT_SNS (0x8f, 1/3), VPH_PWR (0x8e, 1/3) and
++ * USB_IN_V (0x11, 1/16). Every 30 s: VBUS > 4 V -> charger present; percent
++ * is an open-circuit-voltage ESTIMATE (smoothed) for a 4.48 V cell -- load and
++ * charge current shift it by several percent. sweetbattery=0: static 100%,
++ * on battery. If the ADC can't be used the static values are published.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -15,6 +19,26 @@
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
++extern "C" void sweet_spmi_list(unsigned sid);
++
++#define BAT_DESIGN_MAH   4500u     /* cupid */
++#define ADC_BASE         0x3100u   /* PMK8350 VADC, SID 0 */
++#define ADC_STATUS1      0x08u
++#define ADC_APP_SID      0x40u
++#define ADC_DIG_PARAM    0x42u
++#define ADC_FAST_AVG     0x43u
++#define ADC_CH_SEL       0x44u
++#define ADC_DELAY        0x45u
++#define ADC_EN_CTL1      0x46u
++#define ADC_CONV_REQ     0x47u
++#define ADC_DATA0        0x50u
++#define ADC_DATA1        0x51u
++#define ADC_FULL_SCALE   0x70e4u
++#define ADC_SID_PM8350B  3u
++#define ADC_CH_USB_IN    0x11u
++#define ADC_CH_VPH       0x8eu
++#define ADC_CH_VBAT      0x8fu
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -26,8 +50,10 @@ public:
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+-	bool fTimerAdded, fRunning, fReal;
++	bool fTimerAdded, fRunning, fReal, fListed;
+ 	int fLastMode;
++	unsigned fAvgMv, fLastPercent, fPrevPercent, fFails, fPolls;
++	bool fLastExternal;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -35,7 +61,7 @@ private:
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+-	static bool readWord(unsigned address, uint16_t *value);
++	static unsigned adcRead(unsigned sid, unsigned channel, unsigned prescale);
+ 	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+@@ -101,11 +127,11 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Consistent mAh units. powerd computes C*100/M. */
++	const unsigned capacity = (BAT_DESIGN_MAH * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(BAT_DESIGN_MAH);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,8 +145,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", BAT_DESIGN_MAH);
++	putNumber("DesignCapacity", BAT_DESIGN_MAH);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+@@ -137,7 +163,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, BAT_DESIGN_MAH, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -152,52 +178,84 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	}
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+ 	int mode = measured ? 1 : 0;
+-	if (mode != fLastMode) {
++	if (mode != fLastMode || external != fLastExternal ||
++	    percent / 10u != fLastPercent / 10u) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    measured ? "ADC7 VBAT / estimated SOC" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
++		fLastExternal = external;
++		fLastPercent = percent;
+ 	}
+ }
+ 
+-/* Keep the proven single-byte observer command. Read two matching whole
+- * words to reject most torn ADC samples without writing the QG HOLD bit.
+- * This is a bounded consistency check, not a hardware snapshot guarantee. */
+-bool
+-SweetBattery::readWord(unsigned address, uint16_t *value)
++/*
++ * One ADC7 conversion (Linux qcom-spmi-adc5.c adc7_configure + polled EOC):
++ * absolute calibration, timer cal value, decimation index 2, 1 sample, no
++ * settle delay. Returns millivolts at the pin times the prescale, or 0.
++ */
++unsigned
++SweetBattery::adcRead(unsigned sid, unsigned channel, unsigned prescale)
+ {
+-	uint16_t previous = 0;
+-	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+-		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
+-			return false;
+-		}
+-		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+-		if (attempt && next == previous) {
+-			*value = next;
+-			return true;
++	uint8_t app = 0, dig = 0, avg = 0, dly = 0, en = 0, status = 0, lo = 0, hi = 0;
++	if (sweet_spmi_read(0, ADC_BASE + ADC_APP_SID, &app) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_DIG_PARAM, &dig) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_FAST_AVG, &avg) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_DELAY, &dly) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_EN_CTL1, &en)) {
++		return 0;
++	}
++	if (!(en & 0x80u)) {
++		return 0; /* ADC not enabled by the boot chain; don't take it over */
++	}
++	dig = (uint8_t)((dig & ~0x7cu) | (2u << 4) | (2u << 2)); /* abs cal, timer, dec 2 */
++	avg = (uint8_t)(avg & ~0x07u);
++	dly = (uint8_t)(dly & ~0x0fu);
++	if (sweet_spmi_write(0, ADC_BASE + ADC_APP_SID, (uint8_t)((app & ~0x0fu) | (sid & 0x0fu))) ||
++	    sweet_spmi_write(0, ADC_BASE + ADC_DIG_PARAM, dig) ||
++	    sweet_spmi_write(0, ADC_BASE + ADC_FAST_AVG, avg) ||
++	    sweet_spmi_write(0, ADC_BASE + ADC_CH_SEL, (uint8_t)channel) ||
++	    sweet_spmi_write(0, ADC_BASE + ADC_DELAY, dly) ||
++	    sweet_spmi_write(0, ADC_BASE + ADC_CONV_REQ, 0x80u)) {
++		return 0;
++	}
++	bool done = false;
++	for (unsigned i = 0; i < 40 && !done; ++i) {
++		IODelay(500);
++		if (sweet_spmi_read(0, ADC_BASE + ADC_STATUS1, &status)) {
++			return 0;
+ 		}
+-		previous = next;
++		done = (status & 3u) == 1u; /* EOC, no request pending */
+ 	}
+-	return false;
++	if (!done || (status & 0x80u) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_DATA0, &lo) ||
++	    sweet_spmi_read(0, ADC_BASE + ADC_DATA1, &hi)) {
++		return 0;
++	}
++	unsigned code = (unsigned)lo | ((unsigned)hi << 8);
++	if (code == 0x8000u || code > 0x7fffu) {
++		return 0;
++	}
++	return (unsigned)(((uint64_t)code * 1875u * prescale) / ADC_FULL_SCALE);
+ }
+ 
+ unsigned
+ SweetBattery::estimatePercent(unsigned mv)
+ {
+-	/* Generic single-cell curve, intentionally NOT advertised as QG SOC.
+-	 * Load sag, temperature, aging and charging introduce large errors. */
+-	static const unsigned volts[] = {3400, 3500, 3600, 3700, 3800, 3900,
+-	    4000, 4100, 4200, 4350};
+-	static const unsigned soc[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
++	/* Generic open-circuit curve for a 4.48 V Li-ion cell. An estimate only:
++	 * load sag, temperature, aging and charge current shift it. */
++	static const unsigned volts[] = {3400, 3550, 3650, 3720, 3780, 3850,
++	    3950, 4050, 4150, 4250, 4350, 4430};
++	static const unsigned soc[] = {0, 3, 8, 15, 25, 40,
++	    52, 63, 74, 84, 93, 100};
+ 	if (mv <= volts[0]) {
+-		return soc[0];
++		return 1;
+ 	}
+ 	for (unsigned i = 1; i < sizeof(volts) / sizeof(volts[0]); ++i) {
+ 		if (mv < volts[i]) {
+-			return soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
+-			       (volts[i] - volts[i - 1]);
++			unsigned p = soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
++			    (volts[i] - volts[i - 1]);
++			return p ? p : 1;
+ 		}
+ 	}
+ 	return 100;
+@@ -206,44 +264,48 @@ SweetBattery::estimatePercent(unsigned mv)
+ void
+ SweetBattery::poll(void)
+ {
+-	uint8_t type, present, usb, path, charger, error, temperature;
+-	uint16_t rawVoltage;
+-	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
+-	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
+-	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+-	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+-	valid = valid && mv >= 2800 && mv <= 4600;
+-	if (!valid) {
+-		publish(100, 4200, 0, true, true, false, true, false, false);
++	if (!fReal) {
++		publish(100, 4200, 0, false, false, false, false, false, false);
+ 		return;
+ 	}
+-	bool external = (usb & 0x10u) != 0;
+-	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+-	unsigned state = charger & 7u;
+-	bool charging = capable && state >= 1 && state <= 4 &&
+-	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
+-	int ma = 0;
+-	uint8_t subtype;
+-	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
+-	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+-	    rawCurrent != 0x8000;
+-	if (currentValid) {
+-		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+-		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+-		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++	if (!fListed) {
++		fListed = true;
++		sweet_spmi_list(ADC_SID_PM8350B); /* charger peripherals, for later */
++	}
++	unsigned vbat = adcRead(ADC_SID_PM8350B, ADC_CH_VBAT, 3);
++	unsigned vph = adcRead(ADC_SID_PM8350B, ADC_CH_VPH, 3);
++	unsigned vbus = adcRead(ADC_SID_PM8350B, ADC_CH_USB_IN, 16);
++	if (fPolls++ < 3 || (fFails && (fFails % 20u) == 0)) {
++		IOLog("SWEET BATTERY: adc vbat=%umV vph=%umV vbus=%umV\n", vbat, vph, vbus);
++	}
++	/* Zero, floating or implausible data cannot become 0% battery. */
++	if (vbat < 2800 || vbat > 4700) {
++		if (++fFails == 3) {
++			IOLog("SWEET BATTERY: no usable VBAT reading; static values\n");
++		}
++		if (!fAvgMv) {
++			publish(100, 4200, 0, false, false, false, false, false, false);
++		}
++		return;
++	}
++	fFails = 0;
++	bool external = vbus > 4000u && vbus < 22000u;
++	/* While charging the cell reads high by the IR drop; discount it a little. */
++	unsigned mv = external && vbat > 60u ? vbat - 60u : vbat;
++	fAvgMv = fAvgMv ? (fAvgMv * 3u + mv) / 4u : mv;
++	unsigned percent = estimatePercent(fAvgMv);
++	/* Don't let the estimate run backwards against the charger direction. */
++	if (fPrevPercent) {
++		if (external && percent < fPrevPercent) {
++			percent = fPrevPercent;
++		} else if (!external && percent > fPrevPercent) {
++			percent = fPrevPercent;
++		}
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+-	    charging, full, true, currentValid);
++	fPrevPercent = percent;
++	bool full = external && vbat >= 4430u;
++	bool charging = external && !full;
++	publish(full ? 100 : percent, vbat, 0, external, external, charging, full, true, false);
+ }
+ 
+ void
+@@ -262,7 +324,7 @@ SweetBattery::start(IOService *provider)
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-	int real = 0;
++	int real = 1;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */

@@ -1,0 +1,513 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 430b8d3..a7ec45b 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1,6 +1,7 @@
+ /*
+  * Xiaomi 12 (cupid, SM8450) touchscreen: ST FingerTip FTM5 ("st,spi") on
+- * QUP wrapper 0 SE4 (0x990000) in GENI SPI FIFO mode, polled.
++ * QUP wrapper 0 SE4 (0x990000), GENI SPI through GPI DMA (FIFO mode when the
++ * SE allows it), polled.
+  * Board facts from the cupid dtbo (see research/cupid-touch.md):
+  *   SPI  gpio16/17/18 MISO/MOSI/CLK + gpio19 CS, function qup4, mode 0, <=12 MHz
+  *   IRQ  gpio21 (falling, pull-up)        RESET gpio20 (active low)
+@@ -22,8 +23,12 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+@@ -49,6 +54,97 @@ void sweet_touch_init(void);
+ #define TOUCH_SPI_HZ     10000000u
+ #define TOUCH_XO_HZ      19200000u
+ 
++/*
++ * GPI DMA (Linux drivers/dma/qcom/gpi.c). On cupid the boot chain leaves SE4
++ * with its FIFO interface disabled (GENI_IF_DISABLE_RO bit 0): the SE only
++ * moves data through the wrapper's GSI engine, gpi_dma0 at 0x900000 (sm8450:
++ * ee offset 0x10000, apps GPIIs 1-6, SMMU stream 0x5b6). Polled, one GPII:
++ * TX channel 0, RX channel 1, one event ring; rings and buffers in one
++ * physically contiguous, cache-maintained page.
++ */
++#define GPI_PA           0x00900000u
++#define GPI_SIZE         0x60000u
++#define GPI_EE           0x10000u
++#define GPI_SEID         4u
++#define GPI_PROTO_SPI    1u          /* QCOM_GPI_SPI */
++#define GPI_CH_CNTXT(n, k)  (0x20000u + 0x4000u * (n) + 0x80u * (k))
++#define GPI_EV_CNTXT(n)     (0x21000u + 0x4000u * (n))
++#define GPI_CH_DB(n, k)     (0x22000u + 0x4000u * (n) + 0x8u * (k))
++#define GPI_EV_DB(n)        (0x22100u + 0x4000u * (n))
++#define GPI_CH_CMD(n)       (0x23008u + 0x4000u * (n))
++#define GPI_EV_CMD(n)       (0x23010u + 0x4000u * (n))
++#define GPI_TYPE_IRQ(n)     (0x23080u + 0x4000u * (n))
++#define GPI_TYPE_MSK(n)     (0x23088u + 0x4000u * (n))
++#define GPI_SRC_CH(n)       (0x23090u + 0x4000u * (n))
++#define GPI_SRC_EV(n)       (0x23094u + 0x4000u * (n))
++#define GPI_SRC_CH_MSK(n)   (0x23098u + 0x4000u * (n))
++#define GPI_SRC_EV_MSK(n)   (0x2309cu + 0x4000u * (n))
++#define GPI_SRC_CH_CLR(n)   (0x230a0u + 0x4000u * (n))
++#define GPI_SRC_EV_CLR(n)   (0x230a4u + 0x4000u * (n))
++#define GPI_IEOB_MSK(n)     (0x230b8u + 0x4000u * (n))
++#define GPI_IEOB_CLR(n)     (0x230c0u + 0x4000u * (n))
++#define GPI_GLOB_STTS(n)    (0x23100u + 0x4000u * (n))
++#define GPI_GLOB_EN(n)      (0x23108u + 0x4000u * (n))
++#define GPI_GLOB_CLR(n)     (0x23110u + 0x4000u * (n))
++#define GPI_GPII_STTS(n)    (0x23118u + 0x4000u * (n))
++#define GPI_GPII_EN(n)      (0x23120u + 0x4000u * (n))
++#define GPI_GPII_CLR(n)     (0x23128u + 0x4000u * (n))
++#define GPI_INTSET(n)       (0x23180u + 0x4000u * (n))
++#define GPI_MSI_LO(n)       (0x23188u + 0x4000u * (n))
++#define GPI_MSI_HI(n)       (0x2318cu + 0x4000u * (n))
++#define GPI_ERRLOG(n)       (0x23200u + 0x4000u * (n))
++#define GPI_SCRATCH0(n)     (0x23400u + 0x4000u * (n))
++#define GPI_SCRATCH1(n)     (0x23404u + 0x4000u * (n))
++#define GPI_CH_QOS(n, k)    (0x2005cu + 0x4000u * (n) + 0x80u * (k))
++#define GPI_CH_SCR(n, k, i) (0x20060u + 0x4000u * (n) + 0x80u * (k) + 4u * (i))
++/* context words */
++#define GPI_C_CONFIG     0x00u
++#define GPI_C_LEN        0x04u
++#define GPI_C_BASE_LO    0x08u
++#define GPI_C_BASE_HI    0x0cu
++#define GPI_C_RP_LO      0x10u
++#define GPI_C_RP_HI      0x14u
++#define GPI_C_WP_LO      0x18u
++#define GPI_C_INT_MOD    0x20u
++#define GPI_C_MSI_LO     0x28u
++#define GPI_C_MSI_HI     0x2cu
++#define GPI_C_RPU_LO     0x30u
++#define GPI_C_RPU_HI     0x34u
++#define GPI_STATE(v)     (((v) >> 20) & 0xfu)
++#define GPI_ST_ALLOCATED 1u
++#define GPI_ST_STARTED   2u
++#define GPI_CMD_ALLOC    0u
++#define GPI_CMD_START    1u
++#define GPI_CMD_RESET    9u
++#define GPI_CMD_DEALLOC  10u
++#define GPI_EL           16u
++#define GPI_CH_ELS       64u
++#define GPI_EV_ELS       128u
++#define GPI_EV_OFF       0x000u      /* 2 KiB, 2 KiB aligned */
++#define GPI_TX_OFF       0x800u      /* 1 KiB, 1 KiB aligned */
++#define GPI_RX_OFF       0xc00u
++#define GPI_TXB_OFF      0x1000u
++#define GPI_RXB_OFF      0x1100u
++#define GPI_MEM          0x2000u
++/* TREs */
++#define TRE_DMA          0x10u
++#define TRE_GO           0x20u
++#define TRE_CONFIG0      0x22u
++#define TRE_CHAIN        (1u << 0)
++#define TRE_IEOB         (1u << 8)
++#define TRE_IEOT         (1u << 9)
++#define TRE_LINK         (1u << 11)
++#define TRE_TYPE(t)      ((uint32_t)(t) << 16)
++/* events */
++#define EV_XFER_DONE     0x22u
++#define EV_IMMEDIATE     0x30u
++#define EV_QUP_NOTIF     0x31u
++#define EV_CODE_EOT      2u
++#define EV_CODE_EOB      4u
++/* apps_smmu (SMMU-500, Linux arm-smmu.h) */
++#define SMMU_PA          0x15000000u
++#define SMMU_SID_GPI0    0x5b6u
++
+ /* GENI common (Linux include/linux/soc/qcom/geni-se.h) */
+ #define SE_FORCE_DEFAULT 0x020u
+ #define SE_OUTPUT_CTRL   0x024u
+@@ -133,6 +229,13 @@ static struct {
+ 	unsigned extra; /* dummy bytes beyond the documented one */
+ 	uint32_t irq_status, irq_last, active;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
++	/* GPI mode */
++	bool gpi;
++	vm_offset_t gpi_base, mem;
++	uint64_t mem_pa;
++	unsigned gpii, cpol, cpha, clk_src, clk_div;
++	uint32_t tx_wp, rx_wp, ev_rp, ev_wp; /* ring offsets */
++	unsigned gpi_errors;
+ } st;
+ static int touch_sleep_chan;
+ 
+@@ -280,11 +383,324 @@ touch_irq(void)
+ 	return st.irq_last;
+ }
+ 
++static uint32_t
++gpi_rd(uint32_t off)
++{
++	return touch_rd(st.gpi_base, off - GPI_EE);
++}
++
++static void
++gpi_wr(uint32_t off, uint32_t val)
++{
++	touch_wr(st.gpi_base, off - GPI_EE, val);
++}
++
++static void
++gpi_dump(const char *why)
++{
++	unsigned n = st.gpii;
++	printf("SWEET TOUCH: gpi %s gpii=%u tx=%#x rp=%#x rx=%#x rp=%#x ev=%#x rp=%#x/%#x\n", why, n,
++	    gpi_rd(GPI_CH_CNTXT(n, 0)), gpi_rd(GPI_CH_CNTXT(n, 0) + GPI_C_RP_LO),
++	    gpi_rd(GPI_CH_CNTXT(n, 1)), gpi_rd(GPI_CH_CNTXT(n, 1) + GPI_C_RP_LO),
++	    gpi_rd(GPI_EV_CNTXT(n)), gpi_rd(GPI_EV_CNTXT(n) + GPI_C_RP_LO),
++	    (uint32_t)st.mem_pa + GPI_EV_OFF + st.ev_rp);
++	printf("SWEET TOUCH: gpi irq type=%#x ch=%#x ev=%#x glob=%#x gpii=%#x errlog=%#x se-status=%#x m-irq=%#x\n",
++	    gpi_rd(GPI_TYPE_IRQ(n)), gpi_rd(GPI_SRC_CH(n)), gpi_rd(GPI_SRC_EV(n)),
++	    gpi_rd(GPI_GLOB_STTS(n)), gpi_rd(GPI_GPII_STTS(n)), gpi_rd(GPI_ERRLOG(n)),
++	    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
++}
++
++/* Channel (chid 0/1) or event-ring (chid < 0) command; poll the context state. */
++static bool
++gpi_cmd(int chid, uint32_t op, uint32_t want)
++{
++	unsigned n = st.gpii;
++	uint32_t ctx = chid < 0 ? GPI_EV_CNTXT(n) : GPI_CH_CNTXT(n, (unsigned)chid);
++	gpi_wr(chid < 0 ? GPI_EV_CMD(n) : GPI_CH_CMD(n),
++	    (op << 24) | (chid < 0 ? 0u : (uint32_t)chid));
++	for (unsigned i = 0; i < 2500; ++i) {
++		if (GPI_STATE(gpi_rd(ctx)) == want) {
++			gpi_wr(GPI_SRC_CH_CLR(n), 3);
++			gpi_wr(GPI_SRC_EV_CLR(n), 1);
++			return true;
++		}
++		delay(100);
++	}
++	printf("SWEET TOUCH: gpi gpii%u %s%d cmd %u: state %u, want %u\n", n,
++	    chid < 0 ? "ev" : "ch", chid, op, GPI_STATE(gpi_rd(ctx)), want);
++	return false;
++}
++
++/*
++ * The GPI masters memory through apps_smmu as stream 0x5b6. Report how the boot
++ * chain left that stream; if nothing matches it and unmatched streams fault,
++ * add a bypass stream-match entry in a free slot (what Linux's identity domain
++ * amounts to for a DMA-unaware driver).
++ */
++static void
++touch_smmu(void)
++{
++	vm_offset_t g = ml_io_map(SMMU_PA, 0x1000);
++	if (!g) {
++		return;
++	}
++	uint32_t cr0 = touch_rd(g, 0x0), idr0 = touch_rd(g, 0x20);
++	unsigned nsmr = idr0 & 0xffu, free_idx = ~0u;
++	bool exids = (cr0 & (1u << 3)) != 0;
++	printf("SWEET TOUCH: smmu cr0=%#x idr0=%#x smrs=%u clientpd=%u usfcfg=%u exids=%u\n",
++	    cr0, idr0, nsmr, cr0 & 1u, (cr0 >> 10) & 1u, exids);
++	if (cr0 & 1u) {
++		return; /* SMMU disabled: everything passes untranslated */
++	}
++	for (unsigned i = 0; i < nsmr && i < 128; ++i) {
++		uint32_t smr = touch_rd(g, 0x800u + 4u * i), s2cr = touch_rd(g, 0xc00u + 4u * i);
++		bool valid;
++		uint32_t id, mask;
++		if (exids) {
++			valid = (s2cr & (1u << 28)) != 0;
++			id = smr & 0xffffu;
++			mask = smr >> 16;
++		} else {
++			valid = (smr >> 31) != 0;
++			id = smr & 0x7fffu;
++			mask = (smr >> 16) & 0x7fffu;
++		}
++		if (!valid) {
++			if (free_idx == ~0u) {
++				free_idx = i;
++			}
++			continue;
++		}
++		if (((id ^ SMMU_SID_GPI0) & ~mask & 0xffffu) == 0) {
++			printf("SWEET TOUCH: smmu smr%u=%#x s2cr=%#x matches gpi stream (type %u cb %u)\n",
++			    i, smr, s2cr, (s2cr >> 16) & 3u, s2cr & 0xffu);
++			return;
++		}
++	}
++	if (!((cr0 >> 10) & 1u)) {
++		printf("SWEET TOUCH: smmu: gpi stream unmatched, unmatched streams bypass\n");
++		return;
++	}
++	if (free_idx == ~0u) {
++		printf("SWEET TOUCH: smmu: gpi stream unmatched and no free SMR; DMA will fault\n");
++		return;
++	}
++	touch_wr(g, 0xc00u + 4u * free_idx, (1u << 16) | (exids ? (1u << 28) : 0u));
++	touch_wr(g, 0x800u + 4u * free_idx, exids ? SMMU_SID_GPI0 : ((1u << 31) | SMMU_SID_GPI0));
++	printf("SWEET TOUCH: smmu: added bypass smr%u for stream %#x (smr=%#x s2cr=%#x)\n",
++	    free_idx, SMMU_SID_GPI0, touch_rd(g, 0x800u + 4u * free_idx),
++	    touch_rd(g, 0xc00u + 4u * free_idx));
++}
++
++static void
++gpi_put_ring(unsigned chid, uint32_t base_off, uint32_t len)
++{
++	unsigned n = st.gpii;
++	uint32_t c = GPI_CH_CNTXT(n, chid);
++	uint64_t pa = st.mem_pa + base_off;
++	gpi_wr(c + GPI_C_CONFIG, (GPI_EL << 24) | ((chid == 0 ? 1u : 0u) << 3) | 2u);
++	gpi_wr(c + GPI_C_LEN, len);
++	gpi_wr(c + GPI_C_BASE_LO, (uint32_t)pa);
++	gpi_wr(c + GPI_C_BASE_HI, (uint32_t)(pa >> 32));
++	gpi_wr(GPI_CH_DB(n, chid) + 4u, (uint32_t)(pa >> 32));
++	gpi_wr(GPI_CH_SCR(n, chid, 0), ((chid ^ 1u) << 16) | (GPI_PROTO_SPI << 4) | GPI_SEID);
++	gpi_wr(GPI_CH_SCR(n, chid, 1), 0);
++	gpi_wr(GPI_CH_SCR(n, chid, 2), 0);
++	gpi_wr(GPI_CH_SCR(n, chid, 3), 0);
++	gpi_wr(GPI_CH_QOS(n, chid), 1);
++}
++
++static bool
++gpi_setup_gpii(unsigned n)
++{
++	st.gpii = n;
++	if (GPI_STATE(gpi_rd(GPI_CH_CNTXT(n, 0))) || GPI_STATE(gpi_rd(GPI_CH_CNTXT(n, 1))) ||
++	    GPI_STATE(gpi_rd(GPI_EV_CNTXT(n)))) {
++		printf("SWEET TOUCH: gpii%u busy (tx=%#x rx=%#x ev=%#x); skipping\n", n,
++		    gpi_rd(GPI_CH_CNTXT(n, 0)), gpi_rd(GPI_CH_CNTXT(n, 1)), gpi_rd(GPI_EV_CNTXT(n)));
++		return false;
++	}
++	/* gpi_config_interrupts(DEFAULT): the GIC lines stay disabled, we poll. */
++	gpi_wr(GPI_TYPE_MSK(n), 0x4f);
++	gpi_wr(GPI_IEOB_MSK(n), 1);
++	gpi_wr(GPI_SRC_CH_MSK(n), 3);
++	gpi_wr(GPI_SRC_EV_MSK(n), 1);
++	gpi_wr(GPI_GLOB_EN(n), 0xf);
++	gpi_wr(GPI_GPII_EN(n), 0xf);
++	gpi_wr(GPI_MSI_LO(n), 0);
++	gpi_wr(GPI_MSI_HI(n), 0);
++	gpi_wr(GPI_SCRATCH0(n), 0);
++	gpi_wr(GPI_SCRATCH1(n), 0);
++	gpi_wr(GPI_INTSET(n), 1);
++	gpi_wr(GPI_ERRLOG(n), 0);
++	if (!gpi_cmd(-1, GPI_CMD_ALLOC, GPI_ST_ALLOCATED)) {
++		return false;
++	}
++	uint32_t e = GPI_EV_CNTXT(n);
++	uint64_t ev_pa = st.mem_pa + GPI_EV_OFF;
++	gpi_wr(e + GPI_C_CONFIG, (GPI_EL << 24) | (1u << 16) | 2u);
++	gpi_wr(e + GPI_C_LEN, GPI_EV_ELS * GPI_EL);
++	gpi_wr(e + GPI_C_BASE_LO, (uint32_t)ev_pa);
++	gpi_wr(e + GPI_C_BASE_HI, (uint32_t)(ev_pa >> 32));
++	gpi_wr(GPI_EV_DB(n) + 4u, (uint32_t)(ev_pa >> 32));
++	gpi_wr(e + GPI_C_INT_MOD, 0);
++	gpi_wr(e + GPI_C_MSI_LO, 0);
++	gpi_wr(e + GPI_C_MSI_HI, 0);
++	gpi_wr(e + GPI_C_RPU_LO, 0);
++	gpi_wr(e + GPI_C_RPU_HI, 0);
++	st.ev_rp = 0;
++	st.ev_wp = (GPI_EV_ELS - 1u) * GPI_EL;
++	gpi_wr(GPI_EV_DB(n), (uint32_t)ev_pa + st.ev_wp);
++	for (unsigned chid = 0; chid < 2; ++chid) {
++		if (!gpi_cmd((int)chid, GPI_CMD_ALLOC, GPI_ST_ALLOCATED)) {
++			return false;
++		}
++		gpi_put_ring(chid, chid == 0 ? GPI_TX_OFF : GPI_RX_OFF, GPI_CH_ELS * GPI_EL);
++	}
++	st.tx_wp = st.rx_wp = 0;
++	for (unsigned chid = 0; chid < 2; ++chid) {
++		if (!gpi_cmd((int)chid, GPI_CMD_START, GPI_ST_STARTED)) {
++			return false;
++		}
++	}
++	gpi_dump("started");
++	return true;
++}
++
++static bool
++gpi_init(void)
++{
++	st.gpi_base = ml_io_map(GPI_PA, GPI_SIZE);
++	if (kmem_alloc_contig(kernel_map, &st.mem, GPI_MEM, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || !st.gpi_base) {
++		printf("SWEET TOUCH: gpi: no memory/mapping\n");
++		return false;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)st.mem);
++	if (!pn) {
++		return false;
++	}
++	st.mem_pa = ptoa_64(pn);
++	flush_dcache64((addr64_t)st.mem_pa, GPI_MEM, TRUE);
++	touch_smmu();
++	/* geni_se_select_gpi_mode */
++	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
++	touch_wr(st.se, SE_S_IRQ_CLR, 0xffffffffu);
++	touch_wr(st.se, SE_IRQ_ROUTE_EN, 0);
++	touch_wr(st.se, SE_IRQ_EN, touch_rd(st.se, SE_IRQ_EN) &
++	    ~(SE_DONE | SE_TX_WM_IRQ | SE_RX_WM_IRQ | SE_RX_LAST));
++	touch_wr(st.se, SE_DMA, 1);
++	touch_wr(st.se, SE_GSI_EVENT_EN, touch_rd(st.se, SE_GSI_EVENT_EN) | 0xfu);
++	unsigned pick = 0;
++	(void)PE_parse_boot_argn("sweettouchgpii", &pick, sizeof(pick));
++	for (unsigned n = pick ? pick : 1u; n <= 6u; ++n) {
++		if (gpi_setup_gpii(n)) {
++			printf("SWEET TOUCH: gpi ready on gpii%u (mem pa=%#llx)\n", n, (unsigned long long)st.mem_pa);
++			return true;
++		}
++		gpi_dump("setup failed");
++		if (pick) {
++			break;
++		}
++	}
++	return false;
++}
++
++static void
++gpi_tre(uint32_t ring_off, uint32_t *wp, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(st.mem + ring_off + *wp);
++	t[0] = d0;
++	t[1] = d1;
++	t[2] = d2;
++	t[3] = d3;
++	*wp = (*wp + GPI_EL) % (GPI_CH_ELS * GPI_EL);
++}
++
++/* Full duplex through the GSI: RX DMA TRE; TX CONFIG0 + GO(duplex) + DMA TRE. */
++static int
++gpi_xfer(const uint8_t *tx, uint8_t *rx, unsigned n)
++{
++	unsigned g = st.gpii;
++	uint8_t *txb = (uint8_t *)(st.mem + GPI_TXB_OFF), *rxb = (uint8_t *)(st.mem + GPI_RXB_OFF);
++	uint64_t txpa = st.mem_pa + GPI_TXB_OFF, rxpa = st.mem_pa + GPI_RXB_OFF;
++	if (st.dead || n == 0 || n > 64) {
++		return EIO;
++	}
++	memcpy(txb, tx, n);
++	memset(rxb, 0, 64);
++	gpi_tre(GPI_RX_OFF, &st.rx_wp, (uint32_t)rxpa, (uint32_t)(rxpa >> 32), n,
++	    TRE_TYPE(TRE_DMA) | TRE_IEOT);
++	gpi_tre(GPI_TX_OFF, &st.tx_wp, (8u - 4u) | (st.cpha << 12) | (st.cpol << 13) | (3u << 24), 0,
++	    (st.clk_div & 0xfffu) | ((st.clk_src & 0xfu) << 16), TRE_TYPE(TRE_CONFIG0) | TRE_CHAIN);
++	gpi_tre(GPI_TX_OFF, &st.tx_wp, SPI_OP_DUPLEX /* cs 0, no fragmentation */, 0, 0,
++	    TRE_TYPE(TRE_GO) | TRE_CHAIN | TRE_LINK);
++	gpi_tre(GPI_TX_OFF, &st.tx_wp, (uint32_t)txpa, (uint32_t)(txpa >> 32), n,
++	    TRE_TYPE(TRE_DMA) | TRE_IEOT);
++	flush_dcache64((addr64_t)st.mem_pa, GPI_MEM, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gpi_wr(GPI_CH_DB(g, 1), (uint32_t)(st.mem_pa + GPI_RX_OFF) + st.rx_wp);
++	gpi_wr(GPI_CH_DB(g, 0), (uint32_t)(st.mem_pa + GPI_TX_OFF) + st.tx_wp);
++	bool tx_done = false, rx_done = false;
++	int err = ETIMEDOUT;
++	uint32_t ev_pa = (uint32_t)(st.mem_pa + GPI_EV_OFF);
++	for (unsigned i = 0; i < 20000 && !(tx_done && rx_done); ++i) {
++		uint32_t hw = gpi_rd(GPI_EV_CNTXT(g) + GPI_C_RP_LO) - ev_pa;
++		if (hw == st.ev_rp) {
++			delay(1);
++			continue;
++		}
++		flush_dcache64((addr64_t)st.mem_pa + GPI_EV_OFF, GPI_EV_ELS * GPI_EL, TRUE);
++		while (st.ev_rp != hw && hw < GPI_EV_ELS * GPI_EL) {
++			volatile uint32_t *e = (volatile uint32_t *)(st.mem + GPI_EV_OFF + st.ev_rp);
++			uint32_t d[4] = {e[0], e[1], e[2], e[3]};
++			unsigned type = (d[3] >> 16) & 0xffu, chid = d[3] >> 24, code = d[2] >> 24;
++			if (type == EV_XFER_DONE || type == EV_IMMEDIATE) {
++				if (code != EV_CODE_EOT && code != EV_CODE_EOB && code != 1u) {
++					printf("SWEET TOUCH: gpi event %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
++					err = EIO;
++				}
++				if (type == EV_IMMEDIATE && chid == 1) {
++					memcpy(rxb, d, (d[2] & 0xfu) < 8u ? (d[2] & 0xfu) : 8u);
++				}
++				if (chid == 0) {
++					tx_done = true;
++				} else {
++					rx_done = true;
++				}
++			} else if (type != EV_QUP_NOTIF) {
++				printf("SWEET TOUCH: gpi event %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
++			}
++			st.ev_rp = (st.ev_rp + GPI_EL) % (GPI_EV_ELS * GPI_EL);
++			st.ev_wp = (st.ev_wp + GPI_EL) % (GPI_EV_ELS * GPI_EL);
++		}
++		gpi_wr(GPI_EV_DB(g), ev_pa + st.ev_wp);
++		gpi_wr(GPI_IEOB_CLR(g), 1);
++	}
++	if (tx_done && rx_done && err != EIO) {
++		memcpy(rx, rxb, n);
++		st.gpi_errors = 0;
++		return 0;
++	}
++	if (st.gpi_errors++ < 4) {
++		printf("SWEET TOUCH: gpi xfer n=%u err=%d tx=%d rx=%d\n", n, err, tx_done, rx_done);
++		gpi_dump("xfer");
++	}
++	if (st.gpi_errors >= 20) {
++		printf("SWEET TOUCH: gpi keeps failing; stopping\n");
++		st.dead = true;
++	}
++	return err == ETIMEDOUT ? ETIMEDOUT : EIO;
++}
++
+ /* One full-duplex transfer with CS held throughout: tx[0..n) out, rx[0..n) in. */
+ static int
+ touch_xfer(const uint8_t *tx, uint8_t *rx, unsigned n)
+ {
+ 	unsigned sent = 0, got = 0;
++	if (st.gpi) {
++		return gpi_xfer(tx, rx, n);
++	}
+ 	if (st.dead || n == 0 || n > 48) {
+ 		return EIO;
+ 	}
+@@ -460,8 +876,11 @@ touch_se_init(uint32_t se_hz, unsigned level)
+ 	printf("SWEET TOUCH: se4 fw=%#x proto=%u status=%#x tx=%#x rx=%#x if-disable=%#x\n",
+ 	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
+ 	    touch_rd(st.se, SE_IF_DISABLE));
+-	if (touch_rd(st.se, SE_IF_DISABLE) & 1u) {
+-		printf("SWEET TOUCH: FIFO interface flagged disabled; using FIFO anyway (as Linux falls back)\n");
++	int force_fifo = 0;
++	(void)PE_parse_boot_argn("sweettouchfifo", &force_fifo, sizeof(force_fifo));
++	if ((touch_rd(st.se, SE_IF_DISABLE) & 1u) && !force_fifo) {
++		printf("SWEET TOUCH: FIFO interface disabled; using GPI DMA (sweettouchfifo=1 to force FIFO)\n");
++		st.gpi = true;
+ 	}
+ 	if (((fw >> 8) & 0xffu) != GENI_PROTO_SPI ||
+ 	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
+@@ -507,6 +926,8 @@ touch_se_init(uint32_t se_hz, unsigned level)
+ 	touch_wr(st.se, SE_RX_WM, ((tx >> 16) & 0x3fu) - 3u);  /* geni_se_init(depth-3, depth-2) */
+ 	touch_wr(st.se, SE_RX_RFR, ((tx >> 16) & 0x3fu) - 2u);
+ 	touch_wr(st.se, SE_IRQ_EN, SE_EVENTS);
++	st.clk_src = level & 7u;
++	st.clk_div = div;
+ 	printf("SWEET TOUCH: spi se-clk=%u Hz level=%u div=%u -> %u Hz, packing=%#x/%#x\n",
+ 	    se_hz, level, div, se_hz / div, touch_rd(st.se, SE_TX_PACK0),
+ 	    touch_rd(st.se, SE_RX_PACK0));
+@@ -519,6 +940,10 @@ touch_se_init(uint32_t se_hz, unsigned level)
+ 		printf("SWEET TOUCH: inherited FIFO data; stopping\n");
+ 		return false;
+ 	}
++	if (st.gpi && !gpi_init()) {
++		printf("SWEET TOUCH: GPI DMA setup failed; stopping\n");
++		return false;
++	}
+ 	return true;
+ }
+ 
+@@ -585,6 +1010,7 @@ touch_thread(void *arg, wait_result_t result)
+ 	for (unsigned mode = 0; mode < 2 && found < 0 && !st.dead; ++mode) {
+ 		touch_wr(st.se, SPI_CPOL, mode);
+ 		touch_wr(st.se, SPI_CPHA, mode);
++		st.cpol = st.cpha = mode;
+ 		for (unsigned t = 0; t < 3 && found < 0; ++t) {
+ 			memset(id, 0, sizeof(id));
+ 			ie = touch_cmd_read(id_cmd, sizeof(id_cmd), id, sizeof(id));
+@@ -602,6 +1028,7 @@ touch_thread(void *arg, wait_result_t result)
+ 		if (found < 0) {
+ 			touch_wr(st.se, SPI_CPOL, 0);
+ 			touch_wr(st.se, SPI_CPHA, 0);
++			st.cpol = st.cpha = 0;
+ 		}
+ 	}
+ 	printf("SWEET TOUCH: ready=%d chip id %s (offset %d)\n", ready,
