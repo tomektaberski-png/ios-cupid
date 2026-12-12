@@ -1,0 +1,139 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 3f7eca6..b90ff80 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -95,7 +95,7 @@ void sweet_touch_init(void);
+ #define SPI_RX_LEN       0x270u
+ #define SPI_PRE_POST_DLY 0x274u
+ #define SPI_DELAY_CNT    0x278u
+-#define SPI_OP_TX_RX     7u
++#define SPI_OP_DUPLEX    3u /* SPI_TX_ONLY | SPI_RX_ONLY, as Linux spi-geni */
+ #define GENI_PROTO_SPI   1u
+ 
+ #define SE_DONE         (1u << 0)
+@@ -130,6 +130,7 @@ static struct {
+ 	vm_offset_t se, gcc, gpio;
+ 	bool started, dead;
+ 	int raw;
++	unsigned extra; /* dummy bytes beyond the documented one */
+ 	uint32_t irq_status, irq_last, active;
+ 	int x[TOUCH_MAX], y[TOUCH_MAX];
+ } st;
+@@ -292,7 +293,7 @@ touch_xfer(const uint8_t *tx, uint8_t *rx, unsigned n)
+ 	touch_wr(st.se, SPI_TX_LEN, n);
+ 	touch_wr(st.se, SPI_RX_LEN, n);
+ 	touch_wr(st.se, SE_TX_WM, 1);
+-	touch_wr(st.se, SE_CMD, SPI_OP_TX_RX << 27);
++	touch_wr(st.se, SE_CMD, SPI_OP_DUPLEX << 27);
+ 	int err = ETIMEDOUT;
+ 	for (unsigned i = 0; i < 20000; ++i) {
+ 		uint32_t irq = touch_irq();
+@@ -348,14 +349,14 @@ static int
+ touch_cmd_read(const uint8_t *cmd, unsigned nc, uint8_t *out, unsigned len)
+ {
+ 	uint8_t tx[48] = {0}, rx[48];
+-	unsigned n = nc + 1u + len;
++	unsigned n = nc + 1u + st.extra + len;
+ 	if (n > sizeof(tx)) {
+ 		return EINVAL;
+ 	}
+ 	memcpy(tx, cmd, nc);
+ 	int err = touch_xfer(tx, rx, n);
+ 	if (!err) {
+-		memcpy(out, rx + nc + 1u, len);
++		memcpy(out, rx + nc + 1u + st.extra, len);
+ 	}
+ 	return err;
+ }
+@@ -455,7 +456,10 @@ touch_se_init(uint32_t se_hz, unsigned level)
+ 	printf("SWEET TOUCH: se4 fw=%#x proto=%u status=%#x tx=%#x rx=%#x if-disable=%#x\n",
+ 	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
+ 	    touch_rd(st.se, SE_IF_DISABLE));
+-	if (((fw >> 8) & 0xffu) != GENI_PROTO_SPI || (touch_rd(st.se, SE_IF_DISABLE) & 1u) ||
++	if (touch_rd(st.se, SE_IF_DISABLE) & 1u) {
++		printf("SWEET TOUCH: FIFO interface flagged disabled; using FIFO anyway (as Linux falls back)\n");
++	}
++	if (((fw >> 8) & 0xffu) != GENI_PROTO_SPI ||
+ 	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
+ 	    ((tx >> 16) & 0x3fu) < 4u || ((rx >> 16) & 0x3fu) < 4u) {
+ 		printf("SWEET TOUCH: SE4 has no SPI firmware / 32-bit FIFOs; stopping\n");
+@@ -496,8 +500,8 @@ touch_se_init(uint32_t se_hz, unsigned level)
+ 	touch_wr(st.se, SE_RX_PACK0, SE_PACK0);
+ 	touch_wr(st.se, SE_RX_PACK1, SE_PACK1);
+ 	touch_wr(st.se, SE_TX_WM, 0);
+-	touch_wr(st.se, SE_RX_WM, 0);
+-	touch_wr(st.se, SE_RX_RFR, ((rx >> 16) & 0x3fu) - 1u);
++	touch_wr(st.se, SE_RX_WM, ((tx >> 16) & 0x3fu) - 3u);  /* geni_se_init(depth-3, depth-2) */
++	touch_wr(st.se, SE_RX_RFR, ((tx >> 16) & 0x3fu) - 2u);
+ 	touch_wr(st.se, SE_IRQ_EN, SE_EVENTS);
+ 	printf("SWEET TOUCH: spi se-clk=%u Hz level=%u div=%u -> %u Hz, packing=%#x/%#x\n",
+ 	    se_hz, level, div, se_hz / div, touch_rd(st.se, SE_TX_PACK0),
+@@ -542,14 +546,12 @@ touch_thread(void *arg, wait_result_t result)
+ 	/* Hold the IC in reset while the rails come up. */
+ 	touch_gpio(TOUCH_PIN_IRQ, 0, 3, 3, false, false);
+ 	touch_gpio(TOUCH_PIN_RESET, 0, 3, 3, true, false);
+-	int e = sweet_rpmh_vreg_enable("ldoc2", 1800);
+-	if (!e) {
+-		e = sweet_rpmh_vreg_enable("ldoc7", 3300);
+-	}
+-	if (e) {
+-		printf("SWEET TOUCH: rail enable failed %d; stopping\n", e);
+-		goto out;
++	int e2 = sweet_rpmh_vreg_enable("ldoc2", 1800);
++	int e7 = sweet_rpmh_vreg_enable("ldoc7", 3300);
++	if (e2 || e7) {
++		printf("SWEET TOUCH: rail vote L2C=%d L7C=%d; continuing (rails may already be on)\n", e2, e7);
+ 	}
++	int e;
+ 	touch_wait(10);
+ 	touch_gpio(TOUCH_PIN_MISO, 1, 0, 2, false, false); /* qup4, 6 mA, no pull */
+ 	touch_gpio(TOUCH_PIN_MOSI, 1, 0, 2, false, false);
+@@ -572,15 +574,42 @@ touch_thread(void *arg, wait_result_t result)
+ 			touch_wait(20);
+ 		}
+ 	}
+-	uint8_t id_cmd[5] = {FTS_HW_REG_R, 0x20, 0x00, 0x00, 0x00}, id[4] = {0};
+-	int ie = touch_cmd_read(id_cmd, sizeof(id_cmd), id, sizeof(id));
+-	printf("SWEET TOUCH: ready=%d chip-id err=%d %02x %02x fw %02x %02x (FTM5 = 36 xx) irq-pin=%u\n",
+-	    ready, ie, id[0], id[1], id[2], id[3],
+-	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
+-	if (st.dead || ie || id[0] != 0x36) {
++	/* Chip ID: expect 0x36 after one dummy byte in SPI mode 0. If it isn't
++	 * there, look at neighbouring offsets and in mode 3 before giving up. */
++	uint8_t id_cmd[5] = {FTS_HW_REG_R, 0x20, 0x00, 0x00, 0x00}, id[6] = {0};
++	int ie = EIO, found = -1;
++	for (unsigned mode = 0; mode < 2 && found < 0 && !st.dead; ++mode) {
++		touch_wr(st.se, SPI_CPOL, mode);
++		touch_wr(st.se, SPI_CPHA, mode);
++		for (unsigned t = 0; t < 3 && found < 0; ++t) {
++			memset(id, 0, sizeof(id));
++			ie = touch_cmd_read(id_cmd, sizeof(id_cmd), id, sizeof(id));
++			printf("SWEET TOUCH: mode%u chip-id err=%d %02x %02x %02x %02x %02x %02x irq-pin=%u\n",
++			    mode * 3u, ie, id[0], id[1], id[2], id[3], id[4], id[5],
++			    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_PIN_IRQ)) & 1u);
++			for (unsigned o = 0; !ie && o < 3; ++o) {
++				if (id[o] == 0x36 && id[o + 1] != 0x36 && id[o + 1] != 0) {
++					found = (int)o;
++					break;
++				}
++			}
++			touch_wait(10);
++		}
++		if (found < 0) {
++			touch_wr(st.se, SPI_CPOL, 0);
++			touch_wr(st.se, SPI_CPHA, 0);
++		}
++	}
++	printf("SWEET TOUCH: ready=%d chip id %s (offset %d)\n", ready,
++	    found >= 0 ? "found" : "NOT found", found);
++	if (st.dead || found < 0) {
+ 		printf("SWEET TOUCH: no FTM5 answering on SE4; stopping\n");
+ 		goto out;
+ 	}
++	if (found != 0) {
++		printf("SWEET TOUCH: chip answers with %d extra dummy byte(s); adjusting\n", found);
++		st.extra = (unsigned)found;
++	}
+ 	const uint8_t sense_on[3] = {FTS_SCAN_MODE, 0x00, 0x01};
+ 	e = touch_write(sense_on, sizeof(sense_on));
+ 	printf("SWEET TOUCH: sense on err=%d; polling every 8 ms\n", e);
